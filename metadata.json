@@ -1,0 +1,6 @@
+{
+  "name": "Hey JB",
+  "description": "Personal bilingual Bengali and English AI voice assistant with customizable wake phrases, multi-AI provider support, floating status orb, and device controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
