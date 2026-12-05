@@ -19,6 +19,7 @@ import com.heyjb.assistant.speech.SpeechRecognizerManager
 import com.heyjb.assistant.speech.TtsManager
 import com.heyjb.assistant.utils.NetworkMonitor
 import com.heyjb.assistant.wakeword.WakeWordEngine
+import com.heyjb.assistant.data.repository.ChatRepository
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
