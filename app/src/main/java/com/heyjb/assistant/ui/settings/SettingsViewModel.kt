@@ -37,7 +37,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val container = (application as HeyJbApplication).container
     private val settingsRepo = container.settingsRepository
     private val wakeRepo = container.wakePhraseRepository
-    private val chatRepo = container.chatRepository
     private val coordinator = container.assistantCoordinator
     private val aiManager = container.aiProviderManager
     private val ttsManager = container.ttsManager
@@ -146,7 +145,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun stopForegroundService() = HeyJbForegroundService.stop(getApplication())
 
     // Privacy
-    fun clearAllHistory() = viewModelScope.launch { chatRepo.clearAllHistory() }
+    fun onPermissionsUpdated() = coordinator.onPermissionGrantedRefresh()
     fun deleteAllApiKeys() = viewModelScope.launch {
         settingsRepo.deleteAllApiKeys()
         _providerTests.value = emptyMap()

@@ -39,21 +39,23 @@ class SpeechRecognizerManager(private val context: Context) {
 
     fun startListening(
         language: AppLanguage,
+        overrideLocaleTag: String? = null,
         preferShortCommand: Boolean = false,
-        onFinalResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onPartialHypotheses: ((List<String>) -> Unit)? = null,
+        onFinalHypotheses: (List<String>) -> Unit,
+        onError: (code: Int, message: String) -> Unit
     ) {
         scope.launch {
             if (!PermissionUtils.hasMicrophone(context)) {
                 val msg = "Microphone permission is required for voice input."
                 _state.value = _state.value.copy(isListening = false, lastError = msg)
-                onError(msg)
+                onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS, msg)
                 return@launch
             }
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                val msg = "Speech recognition service is unavailable on this device. You can use text input instead."
+                val msg = "Speech recognition service is unavailable on this device."
                 _state.value = _state.value.copy(isAvailable = false, isListening = false, lastError = msg)
-                onError(msg)
+                onError(SpeechRecognizer.ERROR_CLIENT, msg)
                 return@launch
             }
 
@@ -90,39 +92,45 @@ class SpeechRecognizerManager(private val context: Context) {
                         rmsLevel = 0f,
                         lastError = msg
                     )
-                    onError(msg)
+                    onError(error, msg)
                 }
 
                 override fun onResults(results: Bundle?) {
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val best = matches?.firstOrNull()?.trim().orEmpty()
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
+                    val best = matches.firstOrNull().orEmpty()
                     _state.value = _state.value.copy(
                         isListening = false,
                         partialText = best,
                         rmsLevel = 0f,
                         lastError = null
                     )
-                    if (best.isNotEmpty()) {
-                        onFinalResult(best)
+                    if (matches.isNotEmpty()) {
+                        onFinalHypotheses(matches)
                     } else {
-                        onError("Could not hear anything clearly. Please try again.")
+                        onError(SpeechRecognizer.ERROR_NO_MATCH, "কিছু শুনতে পাইনি — আবার বলুন।")
                     }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
+                    val partials = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
                         .orEmpty()
-                    if (partial.isNotBlank()) {
-                        _state.value = _state.value.copy(partialText = partial)
+                    val best = partials.firstOrNull().orEmpty()
+                    if (best.isNotBlank()) {
+                        _state.value = _state.value.copy(partialText = best)
+                        onPartialHypotheses?.invoke(partials)
                     }
                 }
 
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
 
-            val localeTag = LanguageUtils.resolveSpeechLocale(language)
+            val localeTag = overrideLocaleTag ?: LanguageUtils.resolveSpeechLocale(language)
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -131,10 +139,12 @@ class SpeechRecognizerManager(private val context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 if (preferShortCommand) {
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                } else {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
                 }
             }
 
@@ -143,7 +153,7 @@ class SpeechRecognizerManager(private val context: Context) {
             }.onFailure { err ->
                 val msg = "Unable to start speech recognition: ${err.localizedMessage ?: "Error"}"
                 _state.value = _state.value.copy(isListening = false, lastError = msg)
-                onError(msg)
+                onError(SpeechRecognizer.ERROR_CLIENT, msg)
             }
         }
     }
@@ -177,7 +187,7 @@ class SpeechRecognizerManager(private val context: Context) {
         SpeechRecognizer.ERROR_NO_MATCH -> "কিছু শুনতে বা বুঝতে পারিনি — আবার বলুন।"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy. Retrying shortly."
         SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error."
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected (silence timeout)."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো কথা শোনা যায়নি — আবার চেষ্টা করুন।"
         else -> "Speech recognition error (code $code)."
     }
 }

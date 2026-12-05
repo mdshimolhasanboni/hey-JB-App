@@ -8,7 +8,7 @@ Native Android AI voice assistant built with **Kotlin**, **Jetpack Compose**, **
 - **Multi-AI Provider Integration**: Supports **Google Gemini**, **OpenAI ChatGPT**, **DeepSeek**, and **Custom OpenAI-Compatible APIs** with Android Keystore AES-256-GCM encrypted key storage, masked keys, model selection, and live connection testing.
 - **Voice Input & Female-Preferring TTS**: `SpeechRecognizer` (`bn-BD` / `en-US`) + `TextToSpeech` prioritizing installed female Bengali/English voices with speed/pitch sliders, pause/resume/stop, and installed voice selection.
 - **Floating Status Bubble**: Draggable visual-only overlay (`FLAG_NOT_FOCUSABLE`) shown strictly in `ACTIVE` mode when enabled and `SYSTEM_ALERT_WINDOW` is granted.
-- **Local Room Chat History**: Multi-conversation storage, rename, restore, delete, and clear-all privacy controls.
+- **Voice-Only Assistant Dashboard**: Pure hands-free voice UX with animated AI orb, live waveform, spoken response card, and zero chat clutter.
 - **Device Controls**: Installed app launcher, permission-gated contact search, confirmation-gated WhatsApp/Messenger preparation, CameraX photo/video screen, Android Photo Picker gallery analysis, and system settings shortcuts.
 
 ## API Key Configuration

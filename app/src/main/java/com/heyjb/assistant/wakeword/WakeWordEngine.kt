@@ -1,10 +1,7 @@
 package com.heyjb.assistant.wakeword
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.speech.SpeechRecognizer
 import com.heyjb.assistant.data.repository.WakePhraseRepository
 import com.heyjb.assistant.database.entity.WakePhraseEntity
 import com.heyjb.assistant.domain.model.AppLanguage
@@ -19,9 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.sqrt
 
 object DeactivationCommandMatcher {
 
@@ -60,24 +55,29 @@ object DeactivationCommandMatcher {
 data class WakeEngineStatus(
     val isRunning: Boolean = false,
     val isAvailable: Boolean = true,
-    val statusNote: String = "Standby inactive"
+    val statusNote: String = "Wake standby off"
 )
 
 /**
- * Supported foreground-only wake-phrase detection engine.
- * Monitors microphone RMS energy in RAM (discarding samples immediately without recording files)
- * and runs a short SpeechRecognizer check when voice energy crosses threshold.
+ * Supported foreground/in-app wake-phrase standby engine.
+ * Directly listens with SpeechRecognizer partial+final hypotheses while INACTIVE
+ * (avoiding AudioRecord/SpeechRecognizer hardware lock conflicts so the start of
+ * wake phrases like "Hey JB" is never clipped), and immediately discards any
+ * non-matching speech in RAM without displaying, saving, or executing commands.
  */
 class WakeWordEngine(
     private val context: Context,
     private val wakePhraseRepository: WakePhraseRepository,
     private val speechRecognizerManager: SpeechRecognizerManager
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var monitorJob: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var standbyJob: Job? = null
 
     @Volatile
-    private var isCheckingSpeech = false
+    private var isStandbyActive = false
+
+    @Volatile
+    private var wakeMatchedThisCycle = false
 
     private val _status = MutableStateFlow(WakeEngineStatus())
     val status: StateFlow<WakeEngineStatus> = _status.asStateFlow()
@@ -86,13 +86,13 @@ class WakeWordEngine(
         language: AppLanguage,
         onWakePhraseDetected: (WakePhraseEntity) -> Unit
     ) {
-        if (monitorJob?.isActive == true) return
+        if (isStandbyActive) return
 
         if (!PermissionUtils.hasMicrophone(context)) {
             _status.value = WakeEngineStatus(
                 isRunning = false,
                 isAvailable = false,
-                statusNote = "Microphone permission needed for wake-phrase detection."
+                statusNote = "Microphone permission needed for wake standby."
             )
             return
         }
@@ -100,159 +100,142 @@ class WakeWordEngine(
             _status.value = WakeEngineStatus(
                 isRunning = false,
                 isAvailable = false,
-                statusNote = "Speech recognition service unavailable on device. Use manual Activate button."
+                statusNote = "Speech recognition unavailable on this device. Tap Activate manually."
             )
             return
         }
 
-        monitorJob = scope.launch {
-            runVadLoop(language, onWakePhraseDetected)
+        isStandbyActive = true
+        standbyJob?.cancel()
+        standbyJob = scope.launch {
+            runStandbyLoop(language, onWakePhraseDetected)
         }
     }
 
     fun stopStandby() {
-        monitorJob?.cancel()
-        monitorJob = null
-        isCheckingSpeech = false
+        isStandbyActive = false
+        standbyJob?.cancel()
+        standbyJob = null
+        speechRecognizerManager.cancel()
         _status.value = _status.value.copy(
             isRunning = false,
-            statusNote = "Wake detection stopped"
+            statusNote = "Wake standby off"
         )
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun runVadLoop(
+    private suspend fun runStandbyLoop(
         language: AppLanguage,
         onWakePhraseDetected: (WakePhraseEntity) -> Unit
     ) {
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+        _status.value = WakeEngineStatus(
+            isRunning = true,
+            isAvailable = true,
+            statusNote = "Wake standby listening — say \"Hey JB\", \"আত্তা\", \"Besty\"..."
         )
-        if (minBuf <= 0) {
-            _status.value = WakeEngineStatus(
-                isRunning = false,
-                isAvailable = false,
-                statusNote = "Audio hardware unavailable for standby wake detection. Use manual Activate."
-            )
-            return
-        }
 
-        var audioRecord: AudioRecord? = null
-        try {
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
+        var cycleIndex = 0
+        var consecutiveHardErrors = 0
+
+        while (isStandbyActive) {
+            wakeMatchedThisCycle = false
+            var cycleCompleted = false
+            var lastErrorCode = 0
+
+            // In AUTO_MIXED, alternate bn-BD (handles Bengali + many English words) and en-US
+            // every other cycle? Actually bn-BD handles most, and alternating guarantees crisp
+            // recognition for both pure English ("Wake up JB") and pure Bengali ("নাইমা", "আত্তা").
+            val localeTag = when (language) {
+                AppLanguage.BENGALI -> "bn-BD"
+                AppLanguage.ENGLISH -> "en-US"
+                AppLanguage.AUTO_MIXED -> if (cycleIndex % 3 == 2) "en-US" else "bn-BD"
+            }
+            cycleIndex++
+
+            speechRecognizerManager.startListening(
+                language = language,
+                overrideLocaleTag = localeTag,
+                preferShortCommand = true,
+                onPartialHypotheses = { partials ->
+                    if (!isStandbyActive || wakeMatchedThisCycle) return@startListening
+                    scope.launch {
+                        val matched = wakePhraseRepository.matchWakePhraseFromHypotheses(partials)
+                        if (matched != null && isStandbyActive && !wakeMatchedThisCycle) {
+                            wakeMatchedThisCycle = true
+                            stopStandby()
+                            onWakePhraseDetected(matched)
+                            cycleCompleted = true
+                        }
+                    }
+                },
+                onFinalHypotheses = { finals ->
+                    if (!isStandbyActive || wakeMatchedThisCycle) {
+                        cycleCompleted = true
+                        return@startListening
+                    }
+                    scope.launch {
+                        val matched = wakePhraseRepository.matchWakePhraseFromHypotheses(finals)
+                        if (matched != null && isStandbyActive && !wakeMatchedThisCycle) {
+                            wakeMatchedThisCycle = true
+                            stopStandby()
+                            onWakePhraseDetected(matched)
+                        }
+                        consecutiveHardErrors = 0
+                        cycleCompleted = true
+                    }
+                },
+                onError = { code, msg ->
+                    lastErrorCode = code
+                    if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        _status.value = WakeEngineStatus(
+                            isRunning = false,
+                            isAvailable = false,
+                            statusNote = msg
+                        )
+                        isStandbyActive = false
+                    }
+                    cycleCompleted = true
+                }
             )
-            if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+
+            // Wait up to 9s per listening cycle
+            var waited = 0
+            while (isStandbyActive && !cycleCompleted && waited < 9000) {
+                delay(120)
+                waited += 120
+            }
+
+            if (!isStandbyActive || wakeMatchedThisCycle) break
+
+            if (!cycleCompleted) {
+                speechRecognizerManager.cancel()
+            }
+
+            val backoffMs = when (lastErrorCode) {
+                0, SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    consecutiveHardErrors = 0
+                    350L
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    consecutiveHardErrors++
+                    1200L
+                }
+                else -> {
+                    consecutiveHardErrors++
+                    (1000L * consecutiveHardErrors.coerceAtMost(4))
+                }
+            }
+
+            if (consecutiveHardErrors >= 6) {
                 _status.value = WakeEngineStatus(
                     isRunning = false,
                     isAvailable = false,
-                    statusNote = "Could not initialize microphone in standby. Use manual Activate."
+                    statusNote = "Android paused speech standby ($lastErrorCode). Tap Activate or restart standby."
                 )
-                return
+                isStandbyActive = false
+                break
             }
 
-            audioRecord.startRecording()
-            _status.value = WakeEngineStatus(
-                isRunning = true,
-                isAvailable = true,
-                statusNote = "Foreground wake standby active"
-            )
-
-            val buffer = ShortArray(minBuf / 2)
-            var lastTriggerMs = 0L
-
-            while (coroutineContextSafe(monitorJob)) {
-                if (isCheckingSpeech) {
-                    delay(150)
-                    continue
-                }
-                val read = audioRecord.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    val rms = computeRms(buffer, read)
-                    val now = System.currentTimeMillis()
-                    if (rms > 1100.0 && now - lastTriggerMs > 2800L) {
-                        lastTriggerMs = now
-                        isCheckingSpeech = true
-                        runCatching { audioRecord.stop() }
-                        runWakeCheckBurst(language, onWakePhraseDetected)
-                        delay(400)
-                        if (coroutineContextSafe(monitorJob)) {
-                            runCatching { audioRecord.startRecording() }
-                        }
-                    }
-                } else {
-                    delay(80)
-                }
-            }
-        } catch (_: SecurityException) {
-            _status.value = WakeEngineStatus(
-                isRunning = false,
-                isAvailable = false,
-                statusNote = "Android OS restricted background microphone access. Tap Activate manually."
-            )
-        } catch (e: Exception) {
-            _status.value = WakeEngineStatus(
-                isRunning = false,
-                isAvailable = false,
-                statusNote = "Wake standby paused: ${e.localizedMessage ?: "Audio error"}"
-            )
-        } finally {
-            runCatching { audioRecord?.stop() }
-            runCatching { audioRecord?.release() }
+            delay(backoffMs)
         }
     }
-
-    private suspend fun runWakeCheckBurst(
-        language: AppLanguage,
-        onWakePhraseDetected: (WakePhraseEntity) -> Unit
-    ) {
-        var finished = false
-        speechRecognizerManager.startListening(
-            language = language,
-            preferShortCommand = true,
-            onFinalResult = { text ->
-                scope.launch {
-                    val matched = wakePhraseRepository.matchWakePhrase(text)
-                    if (matched != null) {
-                        stopStandby()
-                        onWakePhraseDetected(matched)
-                    }
-                    isCheckingSpeech = false
-                    finished = true
-                }
-            },
-            onError = {
-                isCheckingSpeech = false
-                finished = true
-            }
-        )
-        // Safety timeout so VAD loop never stalls
-        var waited = 0
-        while (!finished && waited < 4500 && isCheckingSpeech) {
-            delay(150)
-            waited += 150
-        }
-        if (isCheckingSpeech) {
-            speechRecognizerManager.cancel()
-            isCheckingSpeech = false
-        }
-    }
-
-    private fun computeRms(samples: ShortArray, count: Int): Double {
-        var sum = 0.0
-        for (i in 0 until count) {
-            val s = samples[i].toDouble()
-            sum += s * s
-        }
-        return sqrt(sum / count.coerceAtLeast(1))
-    }
-
-    private fun coroutineContextSafe(job: Job?): Boolean = job?.isActive == true
 }

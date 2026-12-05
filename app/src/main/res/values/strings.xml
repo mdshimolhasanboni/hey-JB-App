@@ -2,4 +2,6 @@
     <string name="app_name">Hey JB</string>
     <string name="notification_channel_name">Hey JB Assistant Service</string>
     <string name="notification_channel_desc">Displays active or standby voice assistant status and controls.</string>
+    <string name="accessibility_service_description">Allows Hey JB voice assistant to perform hands-free navigation actions you request such as Back, Home, Recents, Notifications, Quick Settings, Scrolling, Screenshot, and Screen Lock.</string>
+    <string name="device_admin_description">Allows Hey JB to lock your phone screen when you give a voice lock command.</string>
 </resources>

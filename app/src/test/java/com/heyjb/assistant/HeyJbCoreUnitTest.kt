@@ -1,5 +1,6 @@
 package com.heyjb.assistant
 
+import com.heyjb.assistant.control.SystemControlAction
 import com.heyjb.assistant.database.DefaultWakePhrases
 import com.heyjb.assistant.domain.model.AiProviderType
 import com.heyjb.assistant.domain.model.MessagingPlatform
@@ -55,6 +56,39 @@ class HeyJbCoreUnitTest {
     fun phoneCommandParserHandlesDeviceActionsAndBlocksProhibitedRequests() {
         val yt = PhoneCommandParser.parse("Open YouTube")
         assertTrue(yt is ParsedDeviceCommand.OpenApp && yt.appName == "YouTube")
+
+        val ytBn = PhoneCommandParser.parse("একটু YouTube খোলো")
+        assertTrue(ytBn is ParsedDeviceCommand.OpenApp && ytBn.appName.equals("YouTube", ignoreCase = true))
+
+        val fbBanglish = PhoneCommandParser.parse("facebook open koro")
+        assertTrue(fbBanglish is ParsedDeviceCommand.OpenApp && fbBanglish.appName.equals("facebook", ignoreCase = true))
+
+        val camBn = PhoneCommandParser.parse("ক্যামেরা খোলো")
+        assertTrue(camBn is ParsedDeviceCommand.OpenCamera && !camBn.startFront)
+
+        val timeBn = PhoneCommandParser.parse("এখন কয়টা বাজে")
+        assertTrue(timeBn is ParsedDeviceCommand.InstantLocalReply)
+
+        val contactBn = PhoneCommandParser.parse("রাহিমের নাম্বার বের করো")
+        assertTrue(contactBn is ParsedDeviceCommand.SearchContacts)
+
+        val torchOn = PhoneCommandParser.parse("লাইট জ্বালাও")
+        assertTrue(torchOn is ParsedDeviceCommand.SystemAction && torchOn.action == SystemControlAction.TORCH_ON)
+
+        val lockPhone = PhoneCommandParser.parse("ফোন লক করো")
+        assertTrue(lockPhone is ParsedDeviceCommand.SystemAction && lockPhone.action == SystemControlAction.LOCK_SCREEN)
+
+        val screenshot = PhoneCommandParser.parse("Take screenshot")
+        assertTrue(screenshot is ParsedDeviceCommand.SystemAction && screenshot.action == SystemControlAction.TAKE_SCREENSHOT)
+
+        val scrollDown = PhoneCommandParser.parse("নিচে স্ক্রল করো")
+        assertTrue(scrollDown is ParsedDeviceCommand.SystemAction && scrollDown.action == SystemControlAction.SCROLL_DOWN)
+
+        val callBn = PhoneCommandParser.parse("রাহিমকে কল করো")
+        assertTrue(callBn is ParsedDeviceCommand.MakeCall && callBn.target.contains("রাহিম"))
+
+        val alarm = PhoneCommandParser.parse("Set alarm for 7:30 am")
+        assertTrue(alarm is ParsedDeviceCommand.SetAlarm && alarm.hour == 7 && alarm.minute == 30)
 
         val wifi = PhoneCommandParser.parse("Open Wi-Fi settings")
         assertTrue(wifi is ParsedDeviceCommand.OpenDeviceSettings && wifi.target == DeviceSettingTarget.WIFI)

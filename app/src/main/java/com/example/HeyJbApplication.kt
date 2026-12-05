@@ -4,8 +4,8 @@ import android.app.Application
 import android.content.Context
 import com.heyjb.assistant.ai.AiProviderManager
 import com.heyjb.assistant.contacts.ContactsManager
+import com.heyjb.assistant.control.DeviceControlManager
 import com.heyjb.assistant.data.preferences.AppPreferences
-import com.heyjb.assistant.data.repository.ChatRepository
 import com.heyjb.assistant.data.repository.SettingsRepository
 import com.heyjb.assistant.data.repository.WakePhraseRepository
 import com.heyjb.assistant.database.HeyJbDatabase
@@ -28,7 +28,6 @@ class AppContainer(context: Context) {
     val database = HeyJbDatabase.getInstance(appContext)
     val dao = database.dao()
 
-    val chatRepository = ChatRepository(dao, appPreferences)
     val wakePhraseRepository = WakePhraseRepository(dao)
     val settingsRepository = SettingsRepository(appPreferences)
 
@@ -43,10 +42,10 @@ class AppContainer(context: Context) {
     val contactsManager = ContactsManager(appContext)
     val messagingHelper = MessagingHelper(appContext)
     val deviceSettingsHelper = DeviceSettingsHelper(appContext)
+    val deviceControlManager = DeviceControlManager(appContext)
 
     val assistantCoordinator = AssistantCoordinator(
         context = appContext,
-        chatRepository = chatRepository,
         wakePhraseRepository = wakePhraseRepository,
         settingsRepository = settingsRepository,
         aiProviderManager = aiProviderManager,
@@ -58,6 +57,7 @@ class AppContainer(context: Context) {
         contactsManager = contactsManager,
         messagingHelper = messagingHelper,
         deviceSettingsHelper = deviceSettingsHelper,
+        deviceControlManager = deviceControlManager,
         networkMonitor = networkMonitor
     )
 }

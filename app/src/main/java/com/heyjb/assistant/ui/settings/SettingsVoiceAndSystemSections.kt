@@ -56,19 +56,15 @@ import com.heyjb.assistant.utils.PermissionUtils
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun GeneralAndPersonalitySection(
+fun GeneralSettingsSection(
     config: AssistantConfigSnapshot,
     onSetName: (String) -> Unit,
     onSetTheme: (AppThemeMode) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onSetStyle: (ResponseStyle) -> Unit,
-    onSetStartActive: (Boolean) -> Unit,
-    onSetPersonality: (PersonalityPreset, String?) -> Unit
+    onSetStartActive: (Boolean) -> Unit
 ) {
     var nameDraft by remember(config.assistantName) { mutableStateOf(config.assistantName) }
-    var customInstr by remember(config.customPersonalityInstruction) {
-        mutableStateOf(config.customPersonalityInstruction)
-    }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         OutlinedTextField(
@@ -130,8 +126,20 @@ fun GeneralAndPersonalitySection(
             }
             Switch(checked = config.startActiveOnLaunch, onCheckedChange = onSetStartActive)
         }
+    }
+}
 
-        Spacer(Modifier.height(4.dp))
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PersonalitySettingsSection(
+    config: AssistantConfigSnapshot,
+    onSetPersonality: (PersonalityPreset, String?) -> Unit
+) {
+    var customInstr by remember(config.customPersonalityInstruction) {
+        mutableStateOf(config.customPersonalityInstruction)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Personality Preset", style = MaterialTheme.typography.titleMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PersonalityPreset.entries.forEach { preset ->
@@ -344,12 +352,10 @@ fun BubbleServiceAndPrivacySection(
     onUpdateBubble: (BubbleSettings) -> Unit,
     onStartService: () -> Unit,
     onStopService: () -> Unit,
-    onClearHistory: () -> Unit,
     onDeleteAllKeys: () -> Unit
 ) {
     val context = LocalContext.current
     val perms = PermissionUtils.snapshot(context)
-    var confirmClearHistory by remember { mutableStateOf(false) }
     var confirmDeleteKeys by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -431,7 +437,7 @@ fun BubbleServiceAndPrivacySection(
             color = NeonCyan
         )
         Text(
-            "All chat history is stored locally in Room. Hey JB never secretly records audio, captures images, or accesses banking/payment apps.",
+            "Voice-only mode: no persistent chat history is stored. Hey JB never secretly records audio, captures images, or accesses banking/payment apps.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -441,32 +447,10 @@ fun BubbleServiceAndPrivacySection(
                 Text("App Permissions")
             }
             OutlinedButton(
-                onClick = { confirmClearHistory = true },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseError)
-            ) { Text("Clear History") }
-            OutlinedButton(
                 onClick = { confirmDeleteKeys = true },
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseError)
             ) { Text("Delete Keys") }
         }
-    }
-
-    if (confirmClearHistory) {
-        AlertDialog(
-            onDismissRequest = { confirmClearHistory = false },
-            title = { Text("Clear Conversation History?") },
-            text = { Text("Delete all local conversations and messages permanently?") },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = RoseError),
-                    onClick = {
-                        onClearHistory()
-                        confirmClearHistory = false
-                    }
-                ) { Text("Clear All") }
-            },
-            dismissButton = { TextButton(onClick = { confirmClearHistory = false }) { Text("Cancel") } }
-        )
     }
 
     if (confirmDeleteKeys) {

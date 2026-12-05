@@ -51,8 +51,32 @@ class WakePhraseRepository(private val dao: HeyJbDao) {
     }
 
     /**
-     * Matches recognized speech against enabled wake phrases while rejecting
-     * long ordinary conversational sentences to prevent accidental triggers.
+     * Common SpeechRecognizer phonetic/transliteration variants for default wake phrases
+     * when Bengali/English recognition outputs alternate spellings.
+     */
+    private val phoneticVariants: Map<String, List<String>> = mapOf(
+        "hey jb" to listOf("hey jb", "hey j b", "a jb", "hey jaypee", "hey jp", "হে জেবি", "হেই জেবি", "এই জেবি", "হেই জে বি"),
+        "hello jb" to listOf("hello jb", "hello j b", "হ্যালো জেবি", "হ্যালো জে বি", "হেলো জেবি"),
+        "wake up jb" to listOf("wake up jb", "wake up j b", "ওয়েক আপ জেবি", "ওয়াক আপ জেবি"),
+        "আত্তা" to listOf("আত্তা", "atta", "atha", "আতা"),
+        "besty" to listOf("besty", "bestie", "বেস্টি", "বেস্তি"),
+        "নাইমা" to listOf("নাইমা", "naima", "nayma", "নাই মা"),
+        "assistant" to listOf("assistant", "অ্যাসিস্ট্যান্ট", "এসিস্ট্যান্ট"),
+        "বউ" to listOf("বউ", "বৌ", "bou", "bow"),
+        "জান" to listOf("জান", "jaan", "jan", "john")
+    )
+
+    suspend fun matchWakePhraseFromHypotheses(hypotheses: List<String>): WakePhraseEntity? {
+        for (h in hypotheses) {
+            val hit = matchWakePhrase(h)
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    /**
+     * Matches recognized speech against enabled wake phrases while avoiding
+     * accidental activation from long ordinary conversation.
      */
     suspend fun matchWakePhrase(spokenText: String): WakePhraseEntity? {
         val normalizedInput = LanguageUtils.normalizeForMatch(spokenText)
@@ -65,23 +89,45 @@ class WakePhraseRepository(private val dao: HeyJbDao) {
         for (candidate in enabled) {
             val normalizedPhrase = LanguageUtils.normalizeForMatch(candidate.phrase)
             if (normalizedPhrase.isBlank()) continue
-            val phraseWords = normalizedPhrase.split(" ").filter { it.isNotBlank() }
 
-            if (normalizedInput == normalizedPhrase) {
-                return candidate
-            }
-            if (phraseWords.size == 1) {
-                if (inputWords.size <= 2 && inputWords.any { it == normalizedPhrase }) {
+            val variants = phoneticVariants[normalizedPhrase] ?: listOf(normalizedPhrase)
+            for (variant in variants) {
+                val normVar = LanguageUtils.normalizeForMatch(variant)
+                val varWords = normVar.split(" ").filter { it.isNotBlank() }
+                if (normalizedInput == normVar) {
                     return candidate
                 }
-            } else {
-                if (normalizedInput.startsWith(normalizedPhrase) &&
-                    inputWords.size <= phraseWords.size + 3
-                ) {
-                    return candidate
+                if (varWords.size == 1) {
+                    if (inputWords.size <= 3 && inputWords.any { it == normVar }) {
+                        return candidate
+                    }
+                } else {
+                    if (normalizedInput.contains(normVar) && inputWords.size <= varWords.size + 4) {
+                        return candidate
+                    }
                 }
             }
         }
         return null
+    }
+
+    /**
+     * Strips a leading wake phrase if the user spoke wake phrase + command in one breath,
+     * e.g., "Hey JB open YouTube" -> "open YouTube".
+     */
+    suspend fun stripLeadingWakePhrase(spokenText: String): String {
+        val norm = LanguageUtils.normalizeForMatch(spokenText)
+        val enabled = getEnabledPhrases()
+        for (candidate in enabled) {
+            val normPhrase = LanguageUtils.normalizeForMatch(candidate.phrase)
+            val variants = phoneticVariants[normPhrase] ?: listOf(normPhrase)
+            for (v in variants) {
+                val nv = LanguageUtils.normalizeForMatch(v)
+                if (norm.startsWith("$nv ")) {
+                    return norm.removePrefix(nv).trim()
+                }
+            }
+        }
+        return spokenText.trim()
     }
 }

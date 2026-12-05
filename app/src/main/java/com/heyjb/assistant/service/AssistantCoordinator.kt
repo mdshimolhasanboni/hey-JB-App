@@ -1,14 +1,18 @@
 package com.heyjb.assistant.service
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.speech.SpeechRecognizer
 import com.heyjb.assistant.ai.AiProviderManager
 import com.heyjb.assistant.ai.AiRequest
 import com.heyjb.assistant.ai.AiResult
 import com.heyjb.assistant.contacts.ContactsManager
-import com.heyjb.assistant.data.repository.ChatRepository
+import com.heyjb.assistant.control.ControlOutcome
+import com.heyjb.assistant.control.DeviceControlManager
 import com.heyjb.assistant.data.repository.SettingsRepository
 import com.heyjb.assistant.data.repository.WakePhraseRepository
+import com.heyjb.assistant.database.entity.MessageEntity
 import com.heyjb.assistant.database.entity.MessageSender
 import com.heyjb.assistant.database.entity.WakePhraseEntity
 import com.heyjb.assistant.domain.model.AssistantConfigSnapshot
@@ -27,7 +31,6 @@ import com.heyjb.assistant.phone.ParsedDeviceCommand
 import com.heyjb.assistant.phone.PhoneCommandParser
 import com.heyjb.assistant.speech.SpeechRecognizerManager
 import com.heyjb.assistant.speech.TtsManager
-import com.heyjb.assistant.utils.LanguageUtils
 import com.heyjb.assistant.utils.NetworkMonitor
 import com.heyjb.assistant.utils.PermissionUtils
 import com.heyjb.assistant.wakeword.DeactivationCommandMatcher
@@ -57,6 +60,7 @@ sealed class AssistantUiEvent {
         val prefilledMessage: String = ""
     ) : AssistantUiEvent()
     data class ShowMessageConfirmation(val draft: PendingMessageDraft) : AssistantUiEvent()
+    data class OpenPermissionIntent(val intent: Intent, val message: String) : AssistantUiEvent()
     data class ShowSnackbar(val message: String) : AssistantUiEvent()
 }
 
@@ -64,7 +68,11 @@ data class AssistantRuntimeState(
     val operatingMode: AssistantOperatingMode = AssistantOperatingMode.INACTIVE,
     val visualState: AssistantVisualState = AssistantVisualState.INACTIVE,
     val statusMessage: String = "Inactive — Say a wake phrase or tap Activate",
-    val activeConversationId: Long = 0L,
+    val lastHeardText: String = "",
+    val lastReplyText: String = "",
+    val lastReplyProvider: String? = null,
+    val lastReplyIsError: Boolean = false,
+    val isContinuousVoiceSession: Boolean = false,
     val isServiceRunning: Boolean = false,
     val isOnline: Boolean = true,
     val wakeStatusNote: String = "Wake standby off",
@@ -73,7 +81,6 @@ data class AssistantRuntimeState(
 
 class AssistantCoordinator(
     private val context: Context,
-    private val chatRepository: ChatRepository,
     private val wakePhraseRepository: WakePhraseRepository,
     val settingsRepository: SettingsRepository,
     val aiProviderManager: AiProviderManager,
@@ -85,6 +92,7 @@ class AssistantCoordinator(
     private val contactsManager: ContactsManager,
     private val messagingHelper: MessagingHelper,
     private val deviceSettingsHelper: DeviceSettingsHelper,
+    private val deviceControlManager: DeviceControlManager,
     val networkMonitor: NetworkMonitor
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -97,28 +105,41 @@ class AssistantCoordinator(
 
     private var currentConfig: AssistantConfigSnapshot = AssistantConfigSnapshot()
     private var generationJob: Job? = null
+    private var pendingAutoListenJob: Job? = null
+
+    // Ephemeral in-memory context for multi-turn voice continuity while ACTIVE (never stored as chat)
+    private val sessionVoiceContext = mutableListOf<MessageEntity>()
 
     init {
         scope.launch {
             wakePhraseRepository.ensureSeeded()
-            val convId = chatRepository.ensureActiveConversation()
-            _runtimeState.value = _runtimeState.value.copy(activeConversationId = convId)
-
             val initialConfig = settingsRepository.configFlow.first()
             currentConfig = initialConfig
             if (initialConfig.startActiveOnLaunch) {
                 activateAssistant(customReply = null, startVoiceImmediately = false)
+            } else {
+                startWakeStandbyIfAllowed()
             }
         }
 
         scope.launch {
             settingsRepository.configFlow.collectLatest { cfg ->
+                val prevMode = currentConfig.wakeEngineMode
                 currentConfig = cfg
                 floatingBubbleManager.syncState(
                     mode = _runtimeState.value.operatingMode,
                     visualState = _runtimeState.value.visualState,
                     settings = cfg.bubbleSettings
                 )
+                if (prevMode != cfg.wakeEngineMode &&
+                    _runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE
+                ) {
+                    if (cfg.wakeEngineMode == WakeEngineMode.MANUAL_ONLY) {
+                        wakeWordEngine.stopStandby()
+                    } else {
+                        startWakeStandbyIfAllowed()
+                    }
+                }
             }
         }
 
@@ -135,15 +156,9 @@ class AssistantCoordinator(
         }
     }
 
-    fun selectOrCreateConversation(id: Long?) {
-        scope.launch {
-            val targetId = if (id == null) {
-                chatRepository.createNewConversation("New Chat")
-            } else {
-                chatRepository.selectConversation(id)
-                id
-            }
-            _runtimeState.value = _runtimeState.value.copy(activeConversationId = targetId)
+    fun onPermissionGrantedRefresh() {
+        if (_runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) {
+            startWakeStandbyIfAllowed()
         }
     }
 
@@ -151,17 +166,18 @@ class AssistantCoordinator(
         _runtimeState.value = _runtimeState.value.copy(isServiceRunning = running)
         if (running &&
             _runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE &&
-            currentConfig.wakeEngineMode == WakeEngineMode.VAD_FOREGROUND
+            currentConfig.wakeEngineMode != WakeEngineMode.MANUAL_ONLY
         ) {
             startWakeStandbyIfAllowed()
-        } else if (!running) {
+        } else if (!running && currentConfig.wakeEngineMode == WakeEngineMode.MANUAL_ONLY) {
             wakeWordEngine.stopStandby()
         }
     }
 
     fun startWakeStandbyIfAllowed() {
         if (_runtimeState.value.operatingMode != AssistantOperatingMode.INACTIVE) return
-        if (currentConfig.wakeEngineMode != WakeEngineMode.VAD_FOREGROUND) {
+        if (currentConfig.wakeEngineMode == WakeEngineMode.MANUAL_ONLY) {
+            wakeWordEngine.stopStandby()
             _runtimeState.value = _runtimeState.value.copy(
                 wakeStatusNote = "Manual activation mode selected"
             )
@@ -186,14 +202,18 @@ class AssistantCoordinator(
     }
 
     private fun activateAssistant(customReply: String?, startVoiceImmediately: Boolean) {
+        pendingAutoListenJob?.cancel()
         wakeWordEngine.stopStandby()
-        val newState = _runtimeState.value.copy(
+        _runtimeState.value = _runtimeState.value.copy(
             operatingMode = AssistantOperatingMode.ACTIVE,
             visualState = AssistantVisualState.IDLE,
-            statusMessage = "Active — Ready for your command",
+            statusMessage = "Active — Ready for your voice command",
+            isContinuousVoiceSession = startVoiceImmediately,
+            lastReplyText = customReply ?: _runtimeState.value.lastReplyText,
+            lastReplyProvider = if (!customReply.isNullOrBlank()) "Wake Response" else _runtimeState.value.lastReplyProvider,
+            lastReplyIsError = false,
             lastError = null
         )
-        _runtimeState.value = newState
         floatingBubbleManager.syncState(
             AssistantOperatingMode.ACTIVE,
             AssistantVisualState.IDLE,
@@ -209,45 +229,50 @@ class AssistantCoordinator(
             ) {
                 if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
                     if (startVoiceImmediately) {
-                        startCommandListening()
+                        scheduleAutoListen(delayMs = 300L)
                     } else {
-                        updateVisualState(AssistantVisualState.IDLE, "Active — Ready")
+                        updateVisualState(AssistantVisualState.IDLE, "Active — Tap Mic to speak")
                     }
                 }
             }
         } else if (startVoiceImmediately) {
-            startCommandListening()
+            scheduleAutoListen(delayMs = 150L)
         }
     }
 
     fun deactivateAssistant(speakConfirmation: Boolean = true) {
+        pendingAutoListenJob?.cancel()
         generationJob?.cancel()
         generationJob = null
         speechRecognizerManager.cancel()
         ttsManager.stop()
+        sessionVoiceContext.clear()
 
         floatingBubbleManager.hide()
 
+        val confirmMsg = "ঠিক আছে, আমি এখন নিষ্ক্রিয় হচ্ছি।"
         _runtimeState.value = _runtimeState.value.copy(
             operatingMode = AssistantOperatingMode.INACTIVE,
             visualState = AssistantVisualState.INACTIVE,
             statusMessage = "Inactive — Say a wake phrase or tap Activate",
+            isContinuousVoiceSession = false,
+            lastReplyText = if (speakConfirmation) confirmMsg else "",
+            lastReplyProvider = if (speakConfirmation) "System" else null,
+            lastReplyIsError = false,
             lastError = null
         )
 
         if (speakConfirmation && currentConfig.voiceSettings.spokenRepliesEnabled) {
             ttsManager.speak(
-                text = "ঠিক আছে, আমি এখন নিষ্ক্রিয় হচ্ছি।",
+                text = confirmMsg,
                 voiceSettings = currentConfig.voiceSettings,
                 language = currentConfig.language
             ) {
-                if (_runtimeState.value.isServiceRunning &&
-                    _runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE
-                ) {
+                if (_runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) {
                     startWakeStandbyIfAllowed()
                 }
             }
-        } else if (_runtimeState.value.isServiceRunning) {
+        } else {
             startWakeStandbyIfAllowed()
         }
     }
@@ -255,7 +280,7 @@ class AssistantCoordinator(
     fun startCommandListening() {
         if (_runtimeState.value.operatingMode != AssistantOperatingMode.ACTIVE) {
             _uiEvents.tryEmit(
-                AssistantUiEvent.ShowSnackbar("Hey JB is Inactive. Tap Activate or say a wake phrase first.")
+                AssistantUiEvent.ShowSnackbar("Hey JB is Inactive. Say a wake phrase or tap Activate first.")
             )
             return
         }
@@ -265,26 +290,36 @@ class AssistantCoordinator(
             return
         }
 
+        pendingAutoListenJob?.cancel()
         ttsManager.stop()
-        updateVisualState(AssistantVisualState.LISTENING, "Listening...")
+        _runtimeState.value = _runtimeState.value.copy(isContinuousVoiceSession = true)
+        updateVisualState(AssistantVisualState.LISTENING, "Listening for your command...")
+
         speechRecognizerManager.startListening(
             language = currentConfig.language,
             preferShortCommand = false,
-            onFinalResult = { recognized ->
-                submitUserInput(text = recognized, attachedImageUri = null, isFromVoice = true)
+            onFinalHypotheses = { hypotheses ->
+                handleVoiceHypotheses(hypotheses)
             },
-            onError = { err ->
-                if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
+            onError = { code, err ->
+                if (_runtimeState.value.operatingMode != AssistantOperatingMode.ACTIVE) return@startListening
+
+                if ((code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                    _runtimeState.value.isContinuousVoiceSession
+                ) {
+                    // Stay ready in Active mode without jarring red error loop
+                    updateVisualState(AssistantVisualState.IDLE, "Active — Tap Mic to speak (or say \"ঘুমাও\")")
+                } else {
                     updateVisualState(AssistantVisualState.ERROR, err, err)
                     scope.launch {
                         delay(2200)
                         if (_runtimeState.value.visualState == AssistantVisualState.ERROR) {
-                            val fallback = if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
-                                AssistantVisualState.IDLE to "Active — Tap mic or type"
+                            val next = if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
+                                AssistantVisualState.IDLE to "Active — Tap Mic to speak"
                             } else {
                                 AssistantVisualState.INACTIVE to "Inactive"
                             }
-                            updateVisualState(fallback.first, fallback.second)
+                            updateVisualState(next.first, next.second)
                         }
                     }
                 }
@@ -293,16 +328,20 @@ class AssistantCoordinator(
     }
 
     fun stopListening() {
+        pendingAutoListenJob?.cancel()
         speechRecognizerManager.stopListening()
+        _runtimeState.value = _runtimeState.value.copy(isContinuousVoiceSession = false)
         if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
             updateVisualState(AssistantVisualState.IDLE, "Active — Ready")
         }
     }
 
     fun cancelGeneration() {
+        pendingAutoListenJob?.cancel()
         generationJob?.cancel()
         generationJob = null
         ttsManager.stop()
+        _runtimeState.value = _runtimeState.value.copy(isContinuousVoiceSession = false)
         if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
             updateVisualState(AssistantVisualState.IDLE, "Stopped")
         } else {
@@ -310,57 +349,50 @@ class AssistantCoordinator(
         }
     }
 
-    fun submitUserInput(
-        text: String,
-        attachedImageUri: Uri? = null,
-        isFromVoice: Boolean = false
-    ) {
-        val cleanText = text.trim()
-        if (cleanText.isEmpty() && attachedImageUri == null) return
+    private fun handleVoiceHypotheses(hypotheses: List<String>) {
+        if (_runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) return
+        val primary = hypotheses.firstOrNull().orEmpty()
+        if (primary.isBlank()) return
 
-        // Enforce strict Inactive rule for voice commands
-        if (isFromVoice && _runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) {
+        // 1. Check deactivation across all hypotheses
+        if (hypotheses.any { DeactivationCommandMatcher.isDeactivationCommand(it) }) {
+            _runtimeState.value = _runtimeState.value.copy(lastHeardText = primary)
+            deactivateAssistant(speakConfirmation = true)
             return
         }
 
-        // Check deactivation command first
-        if (DeactivationCommandMatcher.isDeactivationCommand(cleanText)) {
-            scope.launch {
-                val convId = ensureConvId()
-                chatRepository.addMessage(convId, MessageSender.USER, cleanText)
-                chatRepository.addMessage(
-                    convId,
-                    MessageSender.ASSISTANT,
-                    "ঠিক আছে, আমি এখন নিষ্ক্রিয় হচ্ছি। আবার দরকার হলে wake phrase বলুন।"
-                )
-                deactivateAssistant(speakConfirmation = true)
+        // 2. Strip optional leading wake phrase & check local commands across all hypotheses
+        scope.launch {
+            val cleanedHypotheses = hypotheses.map { wakePhraseRepository.stripLeadingWakePhrase(it) }
+            val bestDisplay = cleanedHypotheses.firstOrNull { it.isNotBlank() } ?: primary
+            _runtimeState.value = _runtimeState.value.copy(lastHeardText = bestDisplay)
+
+            for (candidate in cleanedHypotheses) {
+                val cmd = PhoneCommandParser.parse(candidate)
+                if (cmd !is ParsedDeviceCommand.None) {
+                    executeParsedCommand(cmd)
+                    return@launch
+                }
             }
-            return
-        }
 
-        // If user typed while inactive, auto-activate for text interaction convenience
-        if (!isFromVoice && _runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) {
+            // 3. Otherwise send to selected AI provider
+            askAiProvider(promptText = bestDisplay, attachedImageUri = null)
+        }
+    }
+
+    fun analyzeImageWithVoiceOrPrompt(imageUri: Uri, customQuestion: String? = null) {
+        if (_runtimeState.value.operatingMode == AssistantOperatingMode.INACTIVE) {
             activateAssistant(customReply = null, startVoiceImmediately = false)
         }
+        val prompt = customQuestion?.takeIf { it.isNotBlank() }
+            ?: "Analyze this image clearly and describe what you see in the user's preferred language."
+        _runtimeState.value = _runtimeState.value.copy(lastHeardText = prompt)
+        askAiProvider(promptText = prompt, attachedImageUri = imageUri)
+    }
 
+    private fun askAiProvider(promptText: String, attachedImageUri: Uri?) {
         generationJob?.cancel()
         generationJob = scope.launch {
-            val convId = ensureConvId()
-            val promptText = cleanText.ifBlank { "Please analyze this image and describe what you see." }
-            chatRepository.addMessage(
-                conversationId = convId,
-                sender = MessageSender.USER,
-                content = promptText,
-                attachmentUri = attachedImageUri?.toString()
-            )
-
-            // 1. Check local device commands (Apps, Contacts, Messaging, Camera, Gallery, Settings)
-            if (attachedImageUri == null) {
-                val handledLocally = handleDeviceCommandIfApplicable(convId, promptText)
-                if (handledLocally) return@launch
-            }
-
-            // 2. Call selected AI provider
             updateVisualState(
                 AssistantVisualState.PROCESSING,
                 "Thinking with ${currentConfig.activeProvider.displayName}..."
@@ -374,18 +406,17 @@ class AssistantCoordinator(
                     encodedImageBase64 = it.base64
                     encodedMime = it.mimeType
                 }.onFailure { err ->
-                    val errText = "Could not process attached image: ${err.localizedMessage}"
-                    chatRepository.addMessage(convId, MessageSender.ASSISTANT, errText, isError = true)
+                    val errText = "Could not process selected image: ${err.localizedMessage}"
+                    setReplyResult(errText, currentConfig.activeProvider.displayName, isError = true)
                     updateVisualState(AssistantVisualState.ERROR, errText, errText)
                     return@launch
                 }
             }
 
-            val history = chatRepository.getRecentContext(convId, limit = 12)
             val result = aiProviderManager.generateReply(
                 AiRequest(
                     userPrompt = promptText,
-                    conversationHistory = history.dropLast(1), // avoid duplicating just-saved user prompt
+                    conversationHistory = sessionVoiceContext.takeLast(8),
                     config = currentConfig,
                     imageBase64 = encodedImageBase64,
                     imageMimeType = encodedMime
@@ -394,74 +425,65 @@ class AssistantCoordinator(
 
             when (result) {
                 is AiResult.Success -> {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        sender = MessageSender.ASSISTANT,
-                        content = result.text,
-                        providerName = "${result.provider.displayName} • ${result.model}"
+                    sessionVoiceContext.add(
+                        MessageEntity(conversationId = 0L, sender = MessageSender.USER, content = promptText)
                     )
-                    speakAssistantReply(result.text)
+                    sessionVoiceContext.add(
+                        MessageEntity(conversationId = 0L, sender = MessageSender.ASSISTANT, content = result.text)
+                    )
+                    setReplyResult(
+                        text = result.text,
+                        providerLabel = "${result.provider.displayName} • ${result.model}",
+                        isError = false
+                    )
+                    speakAssistantReply(result.text, resumeListeningAfter = true)
                 }
                 is AiResult.Error -> {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        sender = MessageSender.ASSISTANT,
-                        content = result.message,
-                        providerName = currentConfig.activeProvider.displayName,
-                        isError = true
-                    )
+                    setReplyResult(result.message, currentConfig.activeProvider.displayName, isError = true)
                     updateVisualState(AssistantVisualState.ERROR, result.message, result.message)
                 }
             }
         }
     }
 
-    private suspend fun handleDeviceCommandIfApplicable(convId: Long, text: String): Boolean {
-        return when (val cmd = PhoneCommandParser.parse(text)) {
+    private suspend fun executeParsedCommand(cmd: ParsedDeviceCommand) {
+        when (cmd) {
             is ParsedDeviceCommand.ProhibitedRequest -> {
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, cmd.reason, providerName = "Safety Policy")
-                speakAssistantReply(cmd.reason)
-                true
+                setReplyResult(cmd.reason, "Safety Policy", isError = false)
+                speakAssistantReply(cmd.reason, resumeListeningAfter = false)
+            }
+            is ParsedDeviceCommand.InstantLocalReply -> {
+                setReplyResult(cmd.replyText, "On-Device", isError = false)
+                speakAssistantReply(cmd.replyText, resumeListeningAfter = true)
             }
             is ParsedDeviceCommand.OpenApp -> {
                 val outcome = appLauncher.launchAppByName(cmd.appName)
-                chatRepository.addMessage(
-                    convId,
-                    MessageSender.ASSISTANT,
-                    outcome.message,
-                    providerName = "Device Control",
-                    isError = !outcome.launched
-                )
-                speakAssistantReply(outcome.message)
-                true
+                setReplyResult(outcome.message, "App Control", isError = !outcome.launched)
+                speakAssistantReply(outcome.message, resumeListeningAfter = false)
             }
             is ParsedDeviceCommand.OpenDeviceSettings -> {
-                val (_, msg) = deviceSettingsHelper.openSetting(cmd.target)
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Device Settings")
-                speakAssistantReply(msg)
-                true
+                val (ok, msg) = deviceSettingsHelper.openSetting(cmd.target)
+                setReplyResult(msg, "Device Settings", isError = !ok)
+                speakAssistantReply(msg, resumeListeningAfter = false)
             }
             is ParsedDeviceCommand.OpenCamera -> {
                 val msg = "Opening camera..."
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Camera")
+                setReplyResult(msg, "Camera", isError = false)
                 _uiEvents.emit(AssistantUiEvent.OpenCamera(cmd.startFront, cmd.videoMode))
-                speakAssistantReply(msg)
-                true
+                speakAssistantReply(msg, resumeListeningAfter = false)
             }
             is ParsedDeviceCommand.OpenGallery -> {
                 val msg = "Opening photo picker..."
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Gallery")
+                setReplyResult(msg, "Gallery", isError = false)
                 _uiEvents.emit(AssistantUiEvent.OpenGalleryPicker)
-                speakAssistantReply(msg)
-                true
+                speakAssistantReply(msg, resumeListeningAfter = false)
             }
             is ParsedDeviceCommand.SearchContacts -> {
-                performContactSearch(convId, cmd.query, platform = null, prefill = "")
-                true
+                performContactSearch(cmd.query, platform = null, prefill = "")
             }
             is ParsedDeviceCommand.PrepareMessage -> {
                 if (cmd.recipientQuery.isNotBlank() && PermissionUtils.hasContacts(context)) {
-                    performContactSearch(convId, cmd.recipientQuery, cmd.platform, cmd.messageBody)
+                    performContactSearch(cmd.recipientQuery, cmd.platform, cmd.messageBody)
                 } else {
                     val draft = PendingMessageDraft(
                         platform = cmd.platform,
@@ -470,32 +492,103 @@ class AssistantCoordinator(
                         messageBody = cmd.messageBody
                     )
                     val msg = "Please confirm the recipient and message before opening ${cmd.platform.label}."
-                    chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = cmd.platform.label)
+                    setReplyResult(msg, cmd.platform.label, isError = false)
                     _uiEvents.emit(AssistantUiEvent.ShowMessageConfirmation(draft))
-                    speakAssistantReply(msg)
+                    speakAssistantReply(msg, resumeListeningAfter = false)
                 }
-                true
             }
-            ParsedDeviceCommand.None -> false
+            is ParsedDeviceCommand.SystemAction -> {
+                handleControlOutcome("Device Control", deviceControlManager.executeSystemAction(cmd.action))
+            }
+            is ParsedDeviceCommand.SetAlarm -> {
+                handleControlOutcome("Alarm", deviceControlManager.setAlarm(cmd.hour, cmd.minute, cmd.label))
+            }
+            is ParsedDeviceCommand.SetTimer -> {
+                handleControlOutcome("Timer", deviceControlManager.setTimer(cmd.seconds, cmd.label))
+            }
+            is ParsedDeviceCommand.MakeCall -> {
+                performVoiceCall(cmd.target)
+            }
+            ParsedDeviceCommand.None -> Unit
+        }
+    }
+
+    private suspend fun handleControlOutcome(providerLabel: String, outcome: ControlOutcome) {
+        when (outcome) {
+            is ControlOutcome.Executed -> {
+                setReplyResult(outcome.message, providerLabel, isError = false)
+                speakAssistantReply(outcome.message, resumeListeningAfter = outcome.resumeListening)
+            }
+            is ControlOutcome.NeedsPermission -> {
+                setReplyResult(outcome.message, "Permission Required", isError = false)
+                _uiEvents.emit(AssistantUiEvent.OpenPermissionIntent(outcome.settingsIntent, outcome.message))
+                speakAssistantReply(outcome.message, resumeListeningAfter = false)
+            }
+            is ControlOutcome.Failed -> {
+                setReplyResult(outcome.message, providerLabel, isError = true)
+                speakAssistantReply(outcome.message, resumeListeningAfter = false)
+            }
+        }
+    }
+
+    private suspend fun performVoiceCall(target: String) {
+        val digitsOnly = target.filter { it.isDigit() || it == '+' }
+        if (digitsOnly.length >= 3 && digitsOnly.count { it.isDigit() } >= 3 && target.none { it.isLetter() }) {
+            handleControlOutcome("Phone Call", deviceControlManager.placeDirectCall(digitsOnly))
+            return
+        }
+        if (!PermissionUtils.hasContacts(context)) {
+            val msg = "Contacts permission is needed to find \"$target\" for calling."
+            setReplyResult(msg, "Phone Call", isError = false)
+            _uiEvents.emit(AssistantUiEvent.RequestContactsPermission)
+            speakAssistantReply(msg, resumeListeningAfter = false)
+            return
+        }
+        val res = contactsManager.searchContacts(target)
+        res.onSuccess { list ->
+            when {
+                list.isEmpty() -> {
+                    val msg = "No contact found matching \"$target\"."
+                    setReplyResult(msg, "Phone Call", isError = false)
+                    speakAssistantReply(msg, resumeListeningAfter = false)
+                }
+                list.size == 1 -> {
+                    val c = list.first()
+                    handleControlOutcome("Phone Call", deviceControlManager.placeDirectCall(c.phoneNumber, c.displayName))
+                }
+                else -> {
+                    val exact = list.firstOrNull { it.displayName.equals(target, ignoreCase = true) }
+                    if (exact != null) {
+                        handleControlOutcome("Phone Call", deviceControlManager.placeDirectCall(exact.phoneNumber, exact.displayName))
+                    } else {
+                        val msg = "Found ${list.size} contacts matching \"$target\". Please choose one."
+                        setReplyResult(msg, "Phone Call", isError = false)
+                        _uiEvents.emit(AssistantUiEvent.ShowContactPicker(list, null, ""))
+                        speakAssistantReply(msg, resumeListeningAfter = false)
+                    }
+                }
+            }
+        }.onFailure { err ->
+            val msg = err.localizedMessage ?: "Failed to search contacts."
+            setReplyResult(msg, "Phone Call", isError = true)
+            speakAssistantReply(msg, resumeListeningAfter = false)
         }
     }
 
     fun triggerContactSearchFromUi(query: String) {
         scope.launch {
-            val convId = ensureConvId()
-            performContactSearch(convId, query, null, "")
+            performContactSearch(query, null, "")
         }
     }
 
     private suspend fun performContactSearch(
-        convId: Long,
         query: String,
         platform: MessagingPlatform?,
         prefill: String
     ) {
         if (!PermissionUtils.hasContacts(context)) {
             val msg = "Contacts permission is needed to search phone contacts."
-            chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Contacts")
+            setReplyResult(msg, "Contacts", isError = false)
             _uiEvents.emit(AssistantUiEvent.RequestContactsPermission)
             return
         }
@@ -504,38 +597,27 @@ class AssistantCoordinator(
         res.onSuccess { list ->
             if (list.isEmpty()) {
                 val msg = "No contacts found matching \"$query\"."
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Contacts")
-                speakAssistantReply(msg)
+                setReplyResult(msg, "Contacts", isError = false)
+                speakAssistantReply(msg, resumeListeningAfter = false)
             } else {
                 val msg = "Found ${list.size} matching contact(s). Please select one."
-                chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Contacts")
+                setReplyResult(msg, "Contacts", isError = false)
                 _uiEvents.emit(AssistantUiEvent.ShowContactPicker(list, platform, prefill))
-                speakAssistantReply(msg)
+                speakAssistantReply(msg, resumeListeningAfter = false)
             }
         }.onFailure { err ->
             val msg = err.localizedMessage ?: "Failed to read contacts."
-            chatRepository.addMessage(convId, MessageSender.ASSISTANT, msg, providerName = "Contacts", isError = true)
+            setReplyResult(msg, "Contacts", isError = true)
             updateVisualState(AssistantVisualState.ERROR, msg, msg)
         }
     }
 
     fun confirmAndSendExternalMessage(draft: PendingMessageDraft) {
         scope.launch {
-            val convId = ensureConvId()
             val (ok, info) = messagingHelper.launchPreparedMessage(draft)
-            chatRepository.addMessage(
-                convId,
-                MessageSender.ASSISTANT,
-                info,
-                providerName = draft.platform.label,
-                isError = !ok
-            )
+            setReplyResult(info, draft.platform.label, isError = !ok)
             _uiEvents.emit(AssistantUiEvent.ShowSnackbar(info))
         }
-    }
-
-    fun retryMessage(userPromptText: String) {
-        submitUserInput(text = userPromptText, attachedImageUri = null, isFromVoice = false)
     }
 
     fun testWakeReply(replyText: String) {
@@ -546,10 +628,14 @@ class AssistantCoordinator(
         )
     }
 
-    private fun speakAssistantReply(replyText: String) {
+    private fun speakAssistantReply(replyText: String, resumeListeningAfter: Boolean) {
         if (!currentConfig.voiceSettings.spokenRepliesEnabled || !ttsManager.isAvailable.value) {
             if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
-                updateVisualState(AssistantVisualState.IDLE, "Active — Ready")
+                if (resumeListeningAfter && _runtimeState.value.isContinuousVoiceSession) {
+                    scheduleAutoListen(delayMs = 400L)
+                } else {
+                    updateVisualState(AssistantVisualState.IDLE, "Active — Ready")
+                }
             }
             return
         }
@@ -561,11 +647,35 @@ class AssistantCoordinator(
             language = currentConfig.language
         ) {
             if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE) {
-                updateVisualState(AssistantVisualState.IDLE, "Active — Ready")
+                if (resumeListeningAfter && _runtimeState.value.isContinuousVoiceSession) {
+                    scheduleAutoListen(delayMs = 450L)
+                } else {
+                    updateVisualState(AssistantVisualState.IDLE, "Active — Tap Mic to speak")
+                }
             } else {
                 updateVisualState(AssistantVisualState.INACTIVE, "Inactive")
             }
         }
+    }
+
+    private fun scheduleAutoListen(delayMs: Long) {
+        pendingAutoListenJob?.cancel()
+        pendingAutoListenJob = scope.launch {
+            delay(delayMs)
+            if (_runtimeState.value.operatingMode == AssistantOperatingMode.ACTIVE &&
+                _runtimeState.value.isContinuousVoiceSession
+            ) {
+                startCommandListening()
+            }
+        }
+    }
+
+    private fun setReplyResult(text: String, providerLabel: String, isError: Boolean) {
+        _runtimeState.value = _runtimeState.value.copy(
+            lastReplyText = text,
+            lastReplyProvider = providerLabel,
+            lastReplyIsError = isError
+        )
     }
 
     private fun updateVisualState(
@@ -584,13 +694,5 @@ class AssistantCoordinator(
             visualState = visualState,
             settings = currentConfig.bubbleSettings
         )
-    }
-
-    private suspend fun ensureConvId(): Long {
-        val existing = _runtimeState.value.activeConversationId
-        if (existing > 0L) return existing
-        val created = chatRepository.ensureActiveConversation()
-        _runtimeState.value = _runtimeState.value.copy(activeConversationId = created)
-        return created
     }
 }
