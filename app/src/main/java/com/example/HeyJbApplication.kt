@@ -28,6 +28,7 @@ class AppContainer(context: Context) {
     val appPreferences = AppPreferences(appContext, cryptoManager)
     val database = HeyJbDatabase.getInstance(appContext)
     val dao = database.dao()
+    val chatRepository = ChatRepository(dao, appPreferences)
 
     val wakePhraseRepository = WakePhraseRepository(dao)
     val settingsRepository = SettingsRepository(appPreferences)
